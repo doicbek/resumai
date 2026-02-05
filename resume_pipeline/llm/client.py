@@ -6,10 +6,6 @@ from typing import Any
 
 from openai import OpenAI
 
-from resume_pipeline.utils.logging import get_logger
-
-logger = get_logger(__name__)
-
 
 class LLMClientError(Exception):
     """Raised when the LLM client fails (timeout, non-JSON, etc.)."""
@@ -48,30 +44,12 @@ def completion(
             content = resp.choices[0].message.content
             if content is None:
                 raise LLMClientError("Empty content in completion response")
-            logger.info(
-                "llm_completion",
-                extra={
-                    "step": "llm",
-                    "duration": f"{duration_ms:.0f}ms",
-                    "model": model,
-                    "attempt": attempt + 1,
-                },
-            )
             return content
         except Exception as e:  # noqa: BLE001
             last_error = e
             if attempt < max_retries - 1:
-                wait = 2**attempt
-                logger.warning(
-                    "llm_retry",
-                    extra={"step": "llm", "attempt": attempt + 1, "wait_sec": wait, "error": str(e)},
-                )
-                time.sleep(wait)
+                time.sleep(2**attempt)
             else:
-                logger.error(
-                    "llm_failed",
-                    extra={"step": "llm", "error": str(e)},
-                )
                 raise LLMClientError(f"LLM call failed after {max_retries} attempts: {e}") from e
 
     raise LLMClientError(f"LLM call failed: {last_error}") from last_error
@@ -95,5 +73,4 @@ def completion_json(
     try:
         return json.loads(content)
     except json.JSONDecodeError as e:
-        logger.error("llm_json_parse_failed", extra={"step": "llm", "raw_preview": content[:500]})
         raise LLMClientError(f"LLM response was not valid JSON: {e}") from e

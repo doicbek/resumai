@@ -9,7 +9,7 @@ LOG_FORMAT = "%(asctime)s | %(levelname)s | %(name)s | %(message)s"
 EXTRA_FORMAT = " | %(step)s | %(duration)s"  # optional; only if present
 
 
-def configure_logging(level: int = logging.INFO) -> None:
+def configure_logging(level: int = logging.ERROR) -> None:
     """Configure root logger with structured format. Call once at startup."""
     handler = logging.StreamHandler(sys.stdout)
     handler.setFormatter(logging.Formatter(LOG_FORMAT))

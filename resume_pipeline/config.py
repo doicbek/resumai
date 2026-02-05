@@ -18,6 +18,9 @@ class Settings(BaseSettings):
 
     # Optional
     FIRECRAWL_API_KEY: str | None = None
+    # Optional: folder ID where the resume copy is created (share this folder with the service account;
+    # copy then uses that Drive's quota instead of the service account's limited storage)
+    GOOGLE_DRIVE_COPY_FOLDER_ID: str | None = None
 
     # Optional tuning
     OPENAI_MODEL: str = "gpt-4o-mini"

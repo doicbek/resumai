@@ -2,15 +2,14 @@
 """CLI entrypoint: python run.py linkedin-url [--dry-run] [--output output/custom.pdf]"""
 
 import argparse
+import logging
 import sys
 
 from dotenv import load_dotenv
 
 from resume_pipeline.config import get_config
 from resume_pipeline.pipeline import PipelineError, run_pipeline
-from resume_pipeline.utils.logging import configure_logging, get_logger
-
-logger = get_logger(__name__)
+from resume_pipeline.utils.logging import configure_logging
 
 
 def main() -> int:
@@ -26,11 +25,10 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    configure_logging()
+    configure_logging(level=logging.ERROR)
     try:
         get_config()
     except Exception as e:
-        logger.error("config_failed", extra={"error": str(e)})
         print(f"Configuration error: {e}", file=sys.stderr)
         return 1
 
@@ -44,11 +42,9 @@ def main() -> int:
             print(f"PDF saved to: {result}")
         return 0
     except PipelineError as e:
-        logger.error("pipeline_error", extra={"step": e.step, "detail": e.message})
         print(f"Pipeline failed: {e}", file=sys.stderr)
         return 1
     except Exception as e:
-        logger.exception("pipeline_failed", extra={"error": str(e)})
         print(f"Pipeline failed: {e}", file=sys.stderr)
         return 1
 

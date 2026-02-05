@@ -21,13 +21,13 @@ class JobRequirements(BaseModel):
 
 
 class ModifyBullet(BaseModel):
-    """A single bullet modification: original text, rewrite, and reason."""
+    """A single bullet modification: original text, rewrite, and optional reason."""
 
     model_config = ConfigDict(extra="forbid")
 
     original: str
     rewrite: str  # May contain **text** for bold
-    reason: str
+    reason: str = ""  # Optional: LLM may omit it
 
 
 class ReorderBullet(BaseModel):
@@ -57,3 +57,19 @@ class ValidationResult(BaseModel):
 
     safe: bool
     issues: list[str] = []
+
+
+class IntroBoldPhrases(BaseModel):
+    """Phrases to bold in the intro section only (from keyword highlight LLM)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    phrases: list[str] = []
+
+
+class DiffSummaryResult(BaseModel):
+    """Human-readable 1-2 sentence summary of resume changes."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    summary: str

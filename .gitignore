@@ -8,6 +8,8 @@
 credentials.json
 service-account*.json
 client_secret*.json
+aesthetic-vent-486421-r7-e0414716dc87.json
+pygspread-159021-57bb79bafbbb.json
 *.pem
 
 # Python
@@ -49,5 +51,8 @@ env/
 .DS_Store
 Thumbs.db
 
-# Project output (optional: remove if you want to track generated PDFs)
-# output/
+# User-specific prompts (copy from prompts_example.py and customize)
+resume_pipeline/llm/prompts_user.py
+
+# Project output
+output/

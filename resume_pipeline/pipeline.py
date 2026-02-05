@@ -1,5 +1,7 @@
-"""Pipeline orchestration: scrape -> extract -> copy -> load -> diff -> validate -> apply -> export PDF."""
+"""Pipeline orchestration: scrape -> extract -> copy -> load -> diff -> validate -> apply -> shorten -> export PDF."""
 
+import os
+import tempfile
 import time
 from pathlib import Path
 
@@ -24,19 +26,48 @@ class PipelineError(Exception):
 
 
 def _timed_step(step_name: str):
-    """Context manager to log step duration."""
+    """Context manager for step timing (no logging)."""
 
     class _Timed:
         def __enter__(self):
             self.start = time.perf_counter()
-            logger.info("step_start", extra={"step": step_name})
             return self
 
         def __exit__(self, *args):
-            duration_ms = (time.perf_counter() - self.start) * 1000
-            logger.info("step_end", extra={"step": step_name, "duration": f"{duration_ms:.0f}ms"})
+            pass
 
     return _Timed()
+
+
+def _format_diff_summary(diff) -> str:
+    """Return a short summary of the diff for user output."""
+    from resume_pipeline.models import ResumeDiff
+
+    if not isinstance(diff, ResumeDiff):
+        diff = ResumeDiff.model_validate(diff) if hasattr(diff, "model_dump") else diff
+    parts = []
+    if diff.modify_bullets:
+        parts.append(f"{len(diff.modify_bullets)} bullet(s) modified")
+    if diff.add_keywords:
+        parts.append(f"keywords added: {', '.join(diff.add_keywords)}")
+    if diff.delete_bullets:
+        parts.append(f"{len(diff.delete_bullets)} bullet(s) removed")
+    if diff.reorder_bullets:
+        parts.append(f"{len(diff.reorder_bullets)} bullet(s) reordered")
+    if not parts:
+        return "No changes applied."
+    return "Summary of changes: " + "; ".join(parts) + "."
+
+
+def _make_copy_name(company: str) -> str:
+    """Build a unique copy name: resume_CompanyName_YYYY-MM-DD_HHMMSS."""
+    import re
+    from datetime import datetime
+
+    safe = re.sub(r"[^\w\s-]", "", (company or "company").strip())[:50]
+    safe = re.sub(r"[-\s]+", "_", safe).strip("_") or "company"
+    now = datetime.utcnow()
+    return f"resume_{safe}_{now:%Y-%m-%d}_{now:%H%M%S}"
 
 
 def run_pipeline(
@@ -91,7 +122,11 @@ def run_pipeline(
     copy_id: str | None = None
     if not dry_run:
         with _timed_step("copy_doc"):
-            copy_id = _create_resume_copy(config.RESUME_DOC_ID)
+            copy_id = _create_resume_copy(
+                config.RESUME_DOC_ID,
+                parent_folder_id=config.GOOGLE_DRIVE_COPY_FOLDER_ID,
+                copy_name=_make_copy_name(requirements.company),
+            )
             if not copy_id:
                 raise PipelineError("copy_doc", "Failed to create copy of resume Doc")
     else:
@@ -102,6 +137,7 @@ def run_pipeline(
         resume_data = _load_resume_content(copy_id)
         if not resume_data:
             raise PipelineError("load_resume", "Failed to load resume content from copy")
+    original_text_for_summary = resume_data["text"]
 
     # 5. Generate diff
     with _timed_step("diff_gen"):
@@ -123,14 +159,49 @@ def run_pipeline(
     # 7. Apply edits to copy (or dry-run)
     with _timed_step("apply_edits"):
         if dry_run:
-            logger.info("dry_run_skip_apply", extra={"step": "apply_edits"})
+            print("Would apply: " + _format_diff_summary(diff))
         else:
             _apply_diff_to_doc(copy_id, diff, resume_data)
 
     if dry_run:
         return "(dry-run; no PDF written)"
 
-    # 8. Export PDF
+    # 8. Shorten only if doc is more than one page
+    with _timed_step("shorten"):
+        temp_fd, temp_pdf = tempfile.mkstemp(suffix=".pdf")
+        try:
+            os.close(temp_fd)
+            _export_pdf(copy_id, temp_pdf)
+            pages = _get_pdf_page_count(temp_pdf)
+            if pages > 1:
+                lines_over = _get_lines_over_one_page(copy_id, temp_pdf)
+                if lines_over > 0:
+                    resume_data = _load_resume_content(copy_id)
+                    if resume_data:
+                        shorten_diff = _generate_shorten_diff(resume_data["text"], lines_over, config)
+                        if shorten_diff and (shorten_diff.delete_bullets or shorten_diff.modify_bullets):
+                            _apply_diff_to_doc(copy_id, shorten_diff, resume_data)
+                _shorten_to_one_page(copy_id)
+        finally:
+            if os.path.isfile(temp_pdf):
+                try:
+                    os.remove(temp_pdf)
+                except OSError:
+                    pass
+
+    # 9. Keyword highlight: LLM picks intro keywords only; prefer job-relevant terms (no new bold in experience/education)
+    with _timed_step("keyword_highlight"):
+        _apply_keyword_highlight(copy_id, config, requirements)
+
+    # 10. Human-readable summary of changes (original vs final)
+    final_data = _load_resume_content(copy_id)
+    final_text = (final_data or {}).get("text", "")
+    if original_text_for_summary and final_text:
+        summary = _summarize_resume_diff(original_text_for_summary, final_text, config)
+        if summary:
+            print(summary)
+
+    # 11. Export PDF
     with _timed_step("export_pdf"):
         out_path = output_path or "output/tailored_resume.pdf"
         Path(out_path).parent.mkdir(parents=True, exist_ok=True)
@@ -139,11 +210,17 @@ def run_pipeline(
     return out_path
 
 
-def _create_resume_copy(source_doc_id: str) -> str:
+def _create_resume_copy(
+    source_doc_id: str,
+    parent_folder_id: str | None = None,
+    copy_name: str | None = None,
+) -> str:
     """Create a copy of the resume Doc via Drive API. Returns the new file id."""
     from resume_pipeline.resume.google_docs_editor import create_resume_copy
 
-    return create_resume_copy(source_doc_id)
+    return create_resume_copy(
+        source_doc_id, parent_folder_id=parent_folder_id, copy_name=copy_name
+    )
 
 
 def _load_resume_content(doc_id: str) -> dict | None:
@@ -160,8 +237,50 @@ def _apply_diff_to_doc(doc_id: str, diff: object, resume_data: dict) -> None:
     apply_diff(doc_id, diff, resume_data, dry_run=False)
 
 
+def _get_lines_over_one_page(doc_id: str, temp_pdf_path: str) -> int:
+    """Export doc to temp PDF and return estimated lines to remove to fit one page (0 if already one page)."""
+    from resume_pipeline.resume.google_docs_editor import get_lines_over_one_page
+
+    return get_lines_over_one_page(doc_id, temp_pdf_path)
+
+
+def _generate_shorten_diff(resume_text: str, lines_to_remove: int, config) -> None:
+    """Ask LLM to suggest edits to shorten the resume by lines_to_remove lines. Returns ResumeDiff or None."""
+    from resume_pipeline.resume.diff_generator import generate_shorten_diff
+
+    return generate_shorten_diff(resume_text, lines_to_remove, config)
+
+
+def _shorten_to_one_page(doc_id: str) -> None:
+    """Shorten the Doc to one page (fallback: delete Coursera line / blank lines in a loop until one page)."""
+    from resume_pipeline.resume.google_docs_editor import shorten_to_one_page
+
+    shorten_to_one_page(doc_id)
+
+
+def _get_pdf_page_count(pdf_path: str) -> int:
+    """Return number of pages in the PDF at pdf_path."""
+    from resume_pipeline.resume.google_docs_editor import get_pdf_page_count
+
+    return get_pdf_page_count(pdf_path)
+
+
 def _export_pdf(doc_id: str, output_path: str) -> None:
     """Export the Doc to PDF at output_path."""
     from resume_pipeline.resume.google_docs_editor import export_to_pdf
 
     export_to_pdf(doc_id, output_path)
+
+
+def _apply_keyword_highlight(doc_id: str, config, requirements=None) -> None:
+    """LLM chooses keywords to bold in intro only; prefer job-relevant terms (no new bold in experience/education)."""
+    from resume_pipeline.resume.keyword_highlight import apply_keyword_highlight
+
+    apply_keyword_highlight(doc_id, config, requirements=requirements)
+
+
+def _summarize_resume_diff(original_text: str, final_text: str, config) -> str | None:
+    """Return 1-2 sentence human-readable summary of changes, or None."""
+    from resume_pipeline.resume.diff_summary import summarize_resume_diff
+
+    return summarize_resume_diff(original_text, final_text, config)

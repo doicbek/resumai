@@ -3,10 +3,6 @@
 import re
 from typing import Any
 
-from resume_pipeline.utils.logging import get_logger
-
-logger = get_logger(__name__)
-
 
 class ScrapeError(Exception):
     """Raised when scraping fails (login wall, timeout, etc.)."""
@@ -22,10 +18,15 @@ def scrape_job_posting(
 ) -> str:
     """
     Scrape the job posting at url and return clean markdown text.
-    Uses Firecrawl if FIRECRAWL_API_KEY is set; otherwise Playwright.
+    Tries Firecrawl first if FIRECRAWL_API_KEY is set; on failure (e.g. site not
+    supported, as with LinkedIn) falls back to Playwright.
     """
     if firecrawl_api_key:
-        return _scrape_firecrawl(url, firecrawl_api_key, timeout_seconds)
+        try:
+            return _scrape_firecrawl(url, firecrawl_api_key, timeout_seconds)
+        except Exception:
+            # Firecrawl often rejects LinkedIn; fall through to Playwright
+            pass
     return _scrape_playwright(url, timeout_seconds)
 
 
@@ -55,7 +56,6 @@ def _scrape_firecrawl(url: str, api_key: str, timeout_seconds: int) -> str:
     except ScrapeError:
         raise
     except Exception as e:
-        logger.exception("firecrawl_error", extra={"url": url, "error": str(e)})
         raise ScrapeError(f"Firecrawl failed: {e}") from e
 
 
@@ -74,27 +74,40 @@ def _scrape_playwright(url: str, timeout_seconds: int) -> str:
                 try:
                     page.goto(url, wait_until="domcontentloaded")
                     page.wait_for_timeout(2000)
-                    # LinkedIn job description is often in .jobs-description or similar
-                    body = page.locator("body")
-                    text = body.inner_text()
-                    if not text or len(text.strip()) < 100:
-                        # Try common job content selectors
-                        for sel in [".jobs-description", "[data-test-id='job-description']", "main", "article"]:
-                            el = page.locator(sel).first
-                            if el.count() > 0:
-                                text = el.inner_text()
-                                if text and len(text.strip()) > 50:
-                                    break
+                    # LinkedIn: job description is in a section with id like JobDetails_AboutTheJob or similar
+                    text = None
+                    for sel in [
+                        "[id*='JobDetails']",
+                        "[id*='AboutTheJob']",
+                        "[id*='job-details']",
+                        ".jobs-description__content",
+                        ".jobs-description",
+                        "[data-test-id='job-description']",
+                        ".job-view-layout",
+                        "main",
+                        "article",
+                        "body",
+                    ]:
+                        el = page.locator(sel).first
+                        if el.count() > 0:
+                            raw = el.inner_text()
+                            if raw and len(raw.strip()) > 100:
+                                text = raw
+                                break
+                    if not text or len(text.strip()) < 50:
+                        text = page.locator("body").inner_text() or ""
                     if not text or len(text.strip()) < 50:
                         raise ScrapeError("Page had insufficient job content")
-                    if re.search(r"sign\s*in|log\s*in|login\s+to\s+view", text, re.I):
+                    # Only treat as login wall when content is short and clearly a login prompt
+                    # (LinkedIn often has "Sign in" in nav but still shows job description)
+                    has_login_phrase = bool(re.search(r"sign\s*in|log\s*in|login\s+to\s+view", text, re.I))
+                    if has_login_phrase and len(text.strip()) < 400:
                         raise ScrapeError("Job page requires login; could not scrape content")
                     # Convert plain text to simple markdown (paragraphs)
                     markdown = "\n\n".join(p.strip() for p in text.split("\n") if p.strip())
                     return _clean_markdown(markdown)
                 except Exception as e:
                     if attempt == 0 and ("timeout" in str(e).lower() or "Timeout" in str(type(e).__name__)):
-                        logger.warning("playwright_timeout_retry", extra={"url": url, "attempt": attempt + 1})
                         continue
                     raise ScrapeError(f"Playwright scrape failed: {e}") from e
         finally:
