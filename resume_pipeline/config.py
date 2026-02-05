@@ -21,6 +21,8 @@ class Settings(BaseSettings):
     # Optional: folder ID where the resume copy is created (share this folder with the service account;
     # copy then uses that Drive's quota instead of the service account's limited storage)
     GOOGLE_DRIVE_COPY_FOLDER_ID: str | None = None
+    # Optional: path to a text file listing additional skills (bullet points with "-"). Used by the personal manager agent.
+    ADDITIONAL_SKILLS_PATH: str | None = None
 
     # Optional tuning
     OPENAI_MODEL: str = "gpt-4o-mini"

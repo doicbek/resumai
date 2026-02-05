@@ -1,4 +1,4 @@
-"""Pipeline orchestration: scrape -> extract -> copy -> load -> diff -> validate -> apply -> shorten -> export PDF."""
+"""Pipeline: scrape -> extract -> copy -> load -> discussion (HM + PM) -> synthesize edits -> validate -> apply -> keyword highlight -> shorten -> summarize -> export PDF."""
 
 import os
 import tempfile
@@ -138,50 +138,88 @@ def run_pipeline(
         if not resume_data:
             raise PipelineError("load_resume", "Failed to load resume content from copy")
     original_text_for_summary = resume_data["text"]
+    resume_text = resume_data["text"]
 
-    # 5. Generate diff
-    with _timed_step("diff_gen"):
-        from resume_pipeline.resume.diff_generator import generate_diff
+    # 5. Load additional skills file (optional): bullet points the personal manager can use
+    additional_skills_text = _load_additional_skills(config)
 
-        diff = generate_diff(requirements, resume_data["text"], config=config)
+    # 6. Discussion: Hiring Manager critiques; Personal Manager responds with constraints (resume + additional skills)
+    with _timed_step("discussion"):
+        from resume_pipeline.resume.diff_generator import run_discussion
+
+        transcript = run_discussion(
+            job_markdown, resume_text, additional_skills_text, config=config
+        )
+        for role, content in transcript:
+            _preview = (content[:350] + "...") if len(content) > 350 else content
+            print(f"[discussion] {role} ({len(content)} chars):\n{_preview}\n")
+        from resume_pipeline.resume.diff_generator import _format_transcript
+
+        conversation_transcript = _format_transcript(transcript)
+
+    # 7. Synthesize discussion into edits (no validation; discussion is trusted)
+    from resume_pipeline.resume.diff_generator import synthesize_edits
+
+    with _timed_step("synthesize"):
+        diff = synthesize_edits(
+            conversation_transcript,
+            resume_text,
+            job_markdown,
+            config=config,
+        )
         if diff is None:
-            raise PipelineError("diff_gen", "Diff generation failed")
+            raise PipelineError("synthesize", "Synthesis failed")
+    n_mod, n_del, n_reorder = len(diff.modify_bullets or []), len(diff.delete_bullets or []), len(diff.reorder_bullets or [])
+    print(f"[synthesize] Proposal: {n_mod} modify_bullets, {n_del} delete_bullets, {n_reorder} reorder_bullets")
+    if diff.modify_bullets:
+        for i, m in enumerate(diff.modify_bullets[:3]):
+            orig_preview = (m.original[:60] + "...") if len(m.original) > 60 else m.original
+            rew_preview = (m.rewrite[:50] + "...") if len(m.rewrite) > 50 else m.rewrite
+            print(f"  modify_bullets[{i}]: \"{orig_preview}\" -> \"{rew_preview}\"")
+        if len(diff.modify_bullets) > 3:
+            print(f"  ... and {len(diff.modify_bullets) - 3} more")
 
-    # 6. Validate diff
-    with _timed_step("validate"):
-        from resume_pipeline.resume.diff_validator import validate_diff
-
-        try:
-            validate_diff(resume_data["text"], diff, config=config)
-        except Exception as e:
-            raise PipelineError("validate", str(e)) from e
-
-    # 7. Apply edits to copy (or dry-run)
+    # 8. Apply edits to copy (dry-run only prints summary)
     with _timed_step("apply_edits"):
         if dry_run:
             print("Would apply: " + _format_diff_summary(diff))
         else:
+            print(f"[apply_edits] Applying diff to document: {_format_diff_summary(diff)}")
             _apply_diff_to_doc(copy_id, diff, resume_data)
 
     if dry_run:
         return "(dry-run; no PDF written)"
 
-    # 8. Shorten only if doc is more than one page
+    # 9. Keyword highlight: LLM picks keywords to bold in intro only (knows job description); no bold in header, PROFESSIONAL EXPERIENCE, or EDUCATION & CERTIFICATIONS
+    with _timed_step("keyword_highlight"):
+        _apply_keyword_highlight(copy_id, config, job_description=job_markdown, requirements=requirements)
+
+    # 10. Shorten to one page: loop — check length, one LLM edit at a time, then fallback
     with _timed_step("shorten"):
         temp_fd, temp_pdf = tempfile.mkstemp(suffix=".pdf")
         try:
             os.close(temp_fd)
-            _export_pdf(copy_id, temp_pdf)
-            pages = _get_pdf_page_count(temp_pdf)
-            if pages > 1:
-                lines_over = _get_lines_over_one_page(copy_id, temp_pdf)
-                if lines_over > 0:
-                    resume_data = _load_resume_content(copy_id)
-                    if resume_data:
-                        shorten_diff = _generate_shorten_diff(resume_data["text"], lines_over, config)
-                        if shorten_diff and (shorten_diff.delete_bullets or shorten_diff.modify_bullets):
-                            _apply_diff_to_doc(copy_id, shorten_diff, resume_data)
-                _shorten_to_one_page(copy_id)
+            max_shorten_iterations = 15
+            for _ in range(max_shorten_iterations):
+                _export_pdf(copy_id, temp_pdf)
+                pages = _get_pdf_page_count(temp_pdf)
+                if pages <= 1:
+                    break
+                resume_data = _load_resume_content(copy_id)
+                if not resume_data:
+                    break
+                shorten_diff = _generate_shorten_diff(
+                    resume_data["text"],
+                    lines_to_remove=3,
+                    config=config,
+                    one_edit_only=True,
+                )
+                if not shorten_diff or (
+                    not shorten_diff.delete_bullets and not shorten_diff.modify_bullets
+                ):
+                    break
+                _apply_diff_to_doc(copy_id, shorten_diff, resume_data)
+            _shorten_to_one_page(copy_id, temp_pdf_path=temp_pdf)
         finally:
             if os.path.isfile(temp_pdf):
                 try:
@@ -189,11 +227,7 @@ def run_pipeline(
                 except OSError:
                     pass
 
-    # 9. Keyword highlight: LLM picks intro keywords only; prefer job-relevant terms (no new bold in experience/education)
-    with _timed_step("keyword_highlight"):
-        _apply_keyword_highlight(copy_id, config, requirements)
-
-    # 10. Human-readable summary of changes (original vs final)
+    # 11. Summarize difference to original resume for output
     final_data = _load_resume_content(copy_id)
     final_text = (final_data or {}).get("text", "")
     if original_text_for_summary and final_text:
@@ -201,7 +235,7 @@ def run_pipeline(
         if summary:
             print(summary)
 
-    # 11. Export PDF
+    # 12. Export PDF
     with _timed_step("export_pdf"):
         out_path = output_path or "output/tailored_resume.pdf"
         Path(out_path).parent.mkdir(parents=True, exist_ok=True)
@@ -230,6 +264,20 @@ def _load_resume_content(doc_id: str) -> dict | None:
     return load_resume_content(doc_id)
 
 
+def _load_additional_skills(config) -> str:
+    """Load optional additional skills file (bullet points). Returns content or empty string."""
+    path = getattr(config, "ADDITIONAL_SKILLS_PATH", None)
+    if not path:
+        return ""
+    p = Path(path)
+    if not p.is_file():
+        return ""
+    try:
+        return p.read_text(encoding="utf-8").strip()
+    except Exception:
+        return ""
+
+
 def _apply_diff_to_doc(doc_id: str, diff: object, resume_data: dict) -> None:
     """Apply ResumeDiff to the document (copy)."""
     from resume_pipeline.resume.google_docs_editor import apply_diff
@@ -237,25 +285,24 @@ def _apply_diff_to_doc(doc_id: str, diff: object, resume_data: dict) -> None:
     apply_diff(doc_id, diff, resume_data, dry_run=False)
 
 
-def _get_lines_over_one_page(doc_id: str, temp_pdf_path: str) -> int:
-    """Export doc to temp PDF and return estimated lines to remove to fit one page (0 if already one page)."""
-    from resume_pipeline.resume.google_docs_editor import get_lines_over_one_page
-
-    return get_lines_over_one_page(doc_id, temp_pdf_path)
 
 
-def _generate_shorten_diff(resume_text: str, lines_to_remove: int, config) -> None:
-    """Ask LLM to suggest edits to shorten the resume by lines_to_remove lines. Returns ResumeDiff or None."""
+def _generate_shorten_diff(
+    resume_text: str, lines_to_remove: int, config, *, one_edit_only: bool = False
+):
+    """Ask LLM to suggest edits to shorten the resume. Returns ResumeDiff or None."""
     from resume_pipeline.resume.diff_generator import generate_shorten_diff
 
-    return generate_shorten_diff(resume_text, lines_to_remove, config)
+    return generate_shorten_diff(
+        resume_text, lines_to_remove, config, one_edit_only=one_edit_only
+    )
 
 
-def _shorten_to_one_page(doc_id: str) -> None:
-    """Shorten the Doc to one page (fallback: delete Coursera line / blank lines in a loop until one page)."""
+def _shorten_to_one_page(doc_id: str, temp_pdf_path: str | None = None) -> None:
+    """Shorten the Doc to one page (fallback: delete from end / Coursera line / blank lines until one page)."""
     from resume_pipeline.resume.google_docs_editor import shorten_to_one_page
 
-    shorten_to_one_page(doc_id)
+    shorten_to_one_page(doc_id, temp_pdf_path=temp_pdf_path)
 
 
 def _get_pdf_page_count(pdf_path: str) -> int:
@@ -272,11 +319,15 @@ def _export_pdf(doc_id: str, output_path: str) -> None:
     export_to_pdf(doc_id, output_path)
 
 
-def _apply_keyword_highlight(doc_id: str, config, requirements=None) -> None:
-    """LLM chooses keywords to bold in intro only; prefer job-relevant terms (no new bold in experience/education)."""
+def _apply_keyword_highlight(
+    doc_id: str, config, job_description: str = "", requirements=None
+) -> None:
+    """LLM chooses keywords to bold in intro only (after header, before experience/education); knows job description."""
     from resume_pipeline.resume.keyword_highlight import apply_keyword_highlight
 
-    apply_keyword_highlight(doc_id, config, requirements=requirements)
+    apply_keyword_highlight(
+        doc_id, config, job_description=job_description, requirements=requirements
+    )
 
 
 def _summarize_resume_diff(original_text: str, final_text: str, config) -> str | None:

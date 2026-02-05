@@ -73,3 +73,11 @@ class DiffSummaryResult(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     summary: str
+
+
+class CritiqueResult(BaseModel):
+    """Hiring-manager-style critique of the resume given the job description."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    critique: str

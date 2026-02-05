@@ -249,6 +249,67 @@ def _find_experience_section_start(segments: list[tuple[int, int, str, bool]]) -
     return None
 
 
+def _find_education_section_start(segments: list[tuple[int, int, str, bool]]) -> int | None:
+    """Return the document start index of the education section, or None."""
+    for header in (
+        "{{EDUCATION}}",
+        "EDUCATION & CERTIFICATIONS",
+        "EDUCATION",
+        "Education",
+        "Academic",
+    ):
+        idx = _find_text_index(segments, header)
+        if idx is not None:
+            return idx[0]
+    return None
+
+
+def _find_intro_bold_region(segments: list[tuple[int, int, str, bool]]) -> tuple[int, int]:
+    """
+    Return (start, end) document indices for the region where keyword bolding is allowed:
+    after the header (name/contact), before PROFESSIONAL EXPERIENCE and EDUCATION & CERTIFICATIONS.
+    """
+    # Header ends at first occurrence of summary/profile section marker
+    header_end = 0
+    for marker in ("{{SUMMARY}}", "{{EXPERIENCE}}", "SUMMARY", "Profile", "PROFESSIONAL EXPERIENCE"):
+        idx = _find_text_index(segments, marker)
+        if idx is not None:
+            header_end = idx[0]
+            break
+    protected_start = _get_protected_section_start(segments)
+    return (header_end, protected_start)
+
+
+def _get_protected_section_start(segments: list[tuple[int, int, str, bool]]) -> int:
+    """
+    Return the document index at which job positions and education begin.
+    Content at or after this index must never be removed when shortening.
+    """
+    exp = _find_experience_section_start(segments)
+    edu = _find_education_section_start(segments)
+    candidates = [i for i in (exp, edu) if i is not None]
+    return min(candidates) if candidates else 999999
+
+
+def _range_without_trailing_newline(
+    segments: list[tuple[int, int, str, bool]], start_idx: int, end_idx: int
+) -> tuple[int, int]:
+    """
+    Return (start_idx, end_idx) with end_idx reduced so the range does not include
+    a trailing newline. Docs API deleteContentRange cannot include the newline at the end of a segment.
+    """
+    if end_idx <= start_idx:
+        return (start_idx, end_idx)
+    check = end_idx - 1
+    for seg_start, seg_end, text, _ in segments:
+        if seg_start <= check < seg_end:
+            pos = check - seg_start
+            if 0 <= pos < len(text) and text[pos] == "\n":
+                return (start_idx, end_idx - 1)
+            break
+    return (start_idx, end_idx)
+
+
 def _find_text_index(segments: list[tuple[int, int, str, bool]], search: str) -> tuple[int, int] | None:
     """Find first occurrence of search in concatenated segments. Return (startIndex, endIndex) or None."""
     # Build a simple offset map: segment (start, end) -> we have text in order
@@ -294,6 +355,34 @@ def _find_phrase_in_intro(
     return None
 
 
+def _find_phrase_in_region(
+    segments: list[tuple[int, int, str, bool]],
+    region_start: int,
+    region_end: int,
+    phrase: str,
+) -> tuple[int, int] | None:
+    """Find first occurrence of phrase in [region_start, region_end). Return (startIndex, endIndex) or None."""
+    if not phrase or region_start >= region_end:
+        return None
+    region_segments = [s for s in segments if s[1] > region_start and s[0] < region_end]
+    if not region_segments:
+        return None
+    full = "".join(s[2] for s in region_segments)
+    pos = full.find(phrase)
+    if pos == -1:
+        return None
+    cur = 0
+    for start, end, text, _ in region_segments:
+        if cur + len(text) > pos:
+            s = start + (pos - cur)
+            e = s + len(phrase)
+            if s >= region_start and e <= region_end:
+                return (s, e)
+            return None
+        cur += len(text)
+    return None
+
+
 def apply_diff(
     doc_id: str,
     diff: Any,
@@ -312,18 +401,28 @@ def apply_diff(
     data = resume_data
     segments = data.get("content_segments") or []
     docs = _docs_service()
+    # No "protected section" for main edits—edits may apply anywhere. Only bolding is restricted to intro (see apply_intro_bold_only); shortening protects job/education (see _find_one_deletable_range).
+
+    mod_applied, mod_skip_not_found, mod_skip_other = 0, 0, 0
+    del_applied, del_skip_not_found, del_skip_other = 0, 0, 0
 
     # 1) modify_bullets: replace original with rewrite (plain), one at a time to keep indices valid
     for mod in diff.modify_bullets:
         original = mod.original.strip()
         plain_rewrite = _strip_bold_markers(mod.rewrite)
         if not original:
+            mod_skip_other += 1
             continue
         idx = _find_text_index(segments, original)
         if idx is None:
+            mod_skip_not_found += 1
             continue
-        start_idx, end_idx = idx
+        start_idx, end_idx = _range_without_trailing_newline(segments, *idx)
+        if start_idx >= end_idx:
+            mod_skip_other += 1
+            continue
         if dry_run:
+            mod_applied += 1
             continue
         docs.documents().batchUpdate(
             documentId=doc_id,
@@ -334,6 +433,7 @@ def apply_diff(
                 ],
             },
         ).execute()
+        mod_applied += 1
         data = load_resume_content(doc_id)
         segments = data["content_segments"]
 
@@ -343,19 +443,40 @@ def apply_diff(
     for bullet in diff.delete_bullets:
         bullet = bullet.strip()
         if not bullet:
+            del_skip_other += 1
             continue
         idx = _find_text_index(segments, bullet)
         if idx is None:
+            del_skip_not_found += 1
             continue
-        s, e = idx
+        s, e = _range_without_trailing_newline(segments, *idx)
+        if s >= e:
+            del_skip_other += 1
+            continue
         if dry_run:
+            del_applied += 1
             continue
         docs.documents().batchUpdate(
             documentId=doc_id,
             body={"requests": [{"deleteContentRange": {"range": {"startIndex": s, "endIndex": e}}}]},
         ).execute()
+        del_applied += 1
         data = load_resume_content(doc_id)
         segments = data["content_segments"]
+
+    if not dry_run and (diff.modify_bullets or diff.delete_bullets):
+        print(
+            f"[apply_diff] modify_bullets: {mod_applied} applied, "
+            f"{mod_skip_not_found} skipped (text not found in doc), {mod_skip_other} skipped (other)."
+        )
+        print(
+            f"[apply_diff] delete_bullets: {del_applied} applied, "
+            f"{del_skip_not_found} skipped (text not found), {del_skip_other} skipped (other)."
+        )
+        if mod_skip_not_found or del_skip_not_found:
+            print(
+                "[apply_diff] If many skipped (text not found), the LLM may have returned text that doesn't match the document exactly (e.g. different whitespace or line breaks)."
+            )
 
     # 3) add_keywords: not applied—keywords are incorporated into intro bullets via modify_bullets only (no appending at end).
 
@@ -365,21 +486,23 @@ def apply_diff(
 
 def apply_intro_bold_only(doc_id: str, resume_data: dict[str, Any], phrases: list[str]) -> None:
     """
-    Clear all bold in the intro (before PROFESSIONAL EXPERIENCE), then bold only the given phrases
-    that appear in the intro. No changes to experience or education sections.
+    Clear bold and apply new bold only in the intro region: after the header (name/contact),
+    before PROFESSIONAL EXPERIENCE and EDUCATION & CERTIFICATIONS. No bold in header, experience, or education.
     """
     segments = resume_data.get("content_segments") or []
     if not segments:
         return
-    experience_start = _find_experience_section_start(segments)
-    if experience_start is None:
+    intro_start, intro_end = _find_intro_bold_region(segments)
+    if intro_start >= intro_end:
         return
     docs = _docs_service()
     requests: list[dict] = []
-    # Clear bold in intro
+    # Clear bold only in the intro region (not header, not experience/education)
     for start, end, _text, bold in segments:
-        if start >= experience_start:
+        if start >= intro_end:
             break
+        if start < intro_start:
+            continue
         if bold:
             requests.append({
                 "updateTextStyle": {
@@ -388,12 +511,12 @@ def apply_intro_bold_only(doc_id: str, resume_data: dict[str, Any], phrases: lis
                     "fields": "bold",
                 },
             })
-    # Bold only the suggested phrases in intro (keyword-length only)
+    # Bold only the suggested phrases that fall inside the intro region (keyword-length only)
     for phrase in phrases:
         phrase = (phrase or "").strip()
         if not phrase or len(phrase) > MAX_BOLD_SPAN_CHARS or len(phrase.split()) > MAX_BOLD_SPAN_WORDS:
             continue
-        idx = _find_phrase_in_intro(segments, experience_start, phrase)
+        idx = _find_phrase_in_region(segments, intro_start, intro_end, phrase)
         if idx is not None:
             s, e = idx
             requests.append({
@@ -486,7 +609,8 @@ def _paragraph_ranges_from_content(content: list[dict]) -> list[tuple[int, int, 
 def _find_one_deletable_range(doc_id: str) -> tuple[int, int] | None:
     """
     Return (start_index, end_index) of one range to delete to shorten the doc, or None.
-    Prefers last paragraph, then second-to-last (always safe to remove), then Coursera line, then blank lines.
+    Never returns a range in job positions or education (only intro/summary before those sections).
+    Prefers last paragraph, then second-to-last, then Coursera line (if in intro), then blank lines in intro.
     """
     data = load_resume_content(doc_id)
     segments = data.get("content_segments") or []
@@ -495,22 +619,46 @@ def _find_one_deletable_range(doc_id: str) -> tuple[int, int] | None:
         return None
     body = doc.get("body") or {}
     content = body.get("content") or []
+    protected_start = _get_protected_section_start(segments)
 
     paras = list(_paragraph_ranges_from_content(content))
-    # 1) Prefer last paragraph (and on next call, the new last = former second-to-last); these can always be removed
+
+    def _nonempty(start: int, end: int):
+        s, e = _range_without_trailing_newline(segments, start, end)
+        return (s, e) if s < e else None
+
+    def _allowed(start: int) -> bool:
+        """Only allow deleting content strictly before experience/education."""
+        return start < protected_start
+
+    # 1) Last paragraph (if before job/education and non-empty)
     if paras:
         start, end, _ = paras[-1]
-        return (start, end)
-
-    # 2) Coursera line if present
+        if _allowed(start):
+            r = _nonempty(start, end)
+            if r is not None:
+                return r
+    # 2) Second-to-last paragraph
+    if len(paras) >= 2:
+        start, end, _ = paras[-2]
+        if _allowed(start):
+            r = _nonempty(start, end)
+            if r is not None:
+                return r
+    # 3) Coursera line if present and in intro (not in education section)
     idx = _find_text_index(segments, SHORTEN_ALWAYS_DELETABLE_LINE)
-    if idx is not None:
-        return idx
-
-    # 3) First blank or whitespace-only paragraph
+    if idx is not None and _allowed(idx[0]):
+        r = _nonempty(*idx)
+        if r is not None:
+            return r
+    # 4) First blank or whitespace-only paragraph before job/education
     for start, end, text in paras:
+        if start >= protected_start:
+            continue
         if not text or text.strip() == "":
-            return (start, end)
+            r = _nonempty(start, end)
+            if r is not None:
+                return r
     return None
 
 
@@ -542,6 +690,8 @@ def shorten_to_one_page(doc_id: str, temp_pdf_path: str | None = None) -> None:
             if r is None:
                 return
             start_idx, end_idx = r
+            if start_idx >= end_idx:
+                return
             docs.documents().batchUpdate(
                 documentId=doc_id,
                 body={"requests": [{"deleteContentRange": {"range": {"startIndex": start_idx, "endIndex": end_idx}}}]},

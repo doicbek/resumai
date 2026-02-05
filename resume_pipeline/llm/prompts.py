@@ -1,12 +1,10 @@
 """
-Load prompts from user-specific file (gitignored) or fall back to example prompts.
+Load prompts from user-specific file (gitignored).
 
 - Set PROMPTS_FILE to the path of a .py file to use your prompts (can be outside the repo).
-- Or create prompts_user.py in this directory (copy from prompts_example.py and edit);
-  it is gitignored so your custom prompts are not committed.
-- If neither exists, prompts_example.py (generic, less specific) is used.
+- Or create prompts_user.py in this directory; it is gitignored so your prompts are not committed.
 
-All symbols (EXTRACTION_SYSTEM, diff_user, etc.) are re-exported from the chosen module.
+If neither is available, raises RuntimeError. All symbols are re-exported from the chosen module.
 """
 
 import importlib.util
@@ -14,20 +12,23 @@ import os
 import sys
 from pathlib import Path
 
-# Names that must exist in any prompts module (for validation)
+# Names that must exist in any prompts module (for validation).
+# Discussion: hiring_manager and personal_manager produce free-form text; synthesize_edits returns JSON matching ResumeDiff.
 _REQUIRED = {
     "EXTRACTION_SYSTEM",
     "extraction_user",
-    "DIFF_SYSTEM",
-    "diff_user",
+    "HIRING_MANAGER_SYSTEM",
+    "hiring_manager_user",
+    "PERSONAL_MANAGER_SYSTEM",
+    "personal_manager_user",
+    "SYNTHESIZE_EDITS_SYSTEM",
+    "synthesize_edits_user",
     "SHORTEN_SYSTEM",
     "shorten_user",
     "KEYWORD_HIGHLIGHT_SYSTEM",
     "keyword_highlight_user",
     "SUMMARY_DIFF_SYSTEM",
     "summary_diff_user",
-    "VALIDATION_SYSTEM",
-    "validation_user",
 }
 
 
@@ -64,10 +65,11 @@ def _get_prompts_module():
         if mod is not None and _REQUIRED.issubset(dir(mod)):
             return mod
 
-    # 3) Fallback: example prompts (shipped with repo)
-    from resume_pipeline.llm import prompts_example
-
-    return prompts_example
+    raise RuntimeError(
+        "No prompts file found. Create resume_pipeline/llm/prompts_user.py with the required prompt "
+        "names, or set PROMPTS_FILE to the path of a .py file that defines them. "
+        f"Required: {sorted(_REQUIRED)}."
+    )
 
 
 _prompts = _get_prompts_module()

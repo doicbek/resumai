@@ -11,6 +11,7 @@ A Python pipeline that tailors your resume to a LinkedIn job posting and exports
   - `GOOGLE_APPLICATION_CREDENTIALS` – Path to a **Service Account** JSON key (not OAuth client credentials)
   - `GOOGLE_DRIVE_COPY_FOLDER_ID` – **Required for new service accounts (created after Apr 2025).** Folder ID where the tailored copy is created. Use a folder **inside a Shared Drive** (not My Drive); share the Shared Drive or folder with the service account. See [Google's change](https://forum.rclone.org/t/google-drive-service-account-changes-and-rclone/50136).
   - `FIRECRAWL_API_KEY` – (optional) Prefer Firecrawl for scraping; otherwise Playwright is used
+  - `ADDITIONAL_SKILLS_PATH` – (optional) Path to a text file listing additional skills (bullet points with "-"). Used by the personal manager agent in the discussion.
 
 ## Setup
 
@@ -40,7 +41,7 @@ python run.py "https://www.linkedin.com/jobs/view/1234567890"
 python run.py "https://www.linkedin.com/jobs/view/1234567890" --output output/my_tailored_resume.pdf
 ```
 
-**Dry run:** run the pipeline without creating a Doc copy, applying edits, or exporting a PDF. Useful to check that scraping, extraction, critique, edit proposal, and validation work, and to see which edits would be applied.
+**Dry run:** run the pipeline without creating a Doc copy, applying edits, or exporting a PDF. Useful to check that scraping, extraction, discussion, synthesis, and apply work, and to see which edits would be applied.
 
 ```bash
 python run.py "https://www.linkedin.com/jobs/view/1234567890" --dry-run
@@ -71,20 +72,23 @@ Prompts are user-specific and not in the repo (prompts_user.py is gitignored).
 
 - Create `resume_pipeline/llm/prompts_user.py` with the required names below, or set `PROMPTS_FILE` to the path of a `.py` file that defines them. If neither exists, the pipeline exits with an error.
 
-Required names (all must be defined in your prompts file): `EXTRACTION_SYSTEM`, `extraction_user`, `CRITIQUE_SYSTEM`, `critique_user`, `EDIT_SYSTEM`, `edit_user`, `SHORTEN_SYSTEM`, `shorten_user`, `KEYWORD_HIGHLIGHT_SYSTEM`, `keyword_highlight_user`, `SUMMARY_DIFF_SYSTEM`, `summary_diff_user`, `VALIDATION_SYSTEM`, `validation_user`.
+Required names (all must be defined in your prompts file): `EXTRACTION_SYSTEM`, `extraction_user`, `HIRING_MANAGER_SYSTEM`, `hiring_manager_user`, `PERSONAL_MANAGER_SYSTEM`, `personal_manager_user`, `SYNTHESIZE_EDITS_SYSTEM`, `synthesize_edits_user`, `SHORTEN_SYSTEM`, `shorten_user`, `KEYWORD_HIGHLIGHT_SYSTEM`, `keyword_highlight_user`, `SUMMARY_DIFF_SYSTEM`, `summary_diff_user`. (Validation is not used; the discussion is trusted.)
 
 Prompt signatures (for reference):
-- `critique_user(job_description: str, resume_text: str) -> str`
-- `edit_user(job_description: str, resume_text: str, critique: str) -> str`
+- `hiring_manager_user(job_description: str, resume_text: str) -> str`
+- `personal_manager_user(resume_text: str, additional_skills_text: str, hiring_manager_critique: str) -> str`
+- `synthesize_edits_user(conversation_transcript: str, resume_text: str, job_description: str) -> str`
 - `keyword_highlight_user(resume_text: str, job_description: str) -> str` (or single-arg for backward compatibility)
 
 ## Resume format
 
 Your Google Doc resume should use section markers such as `{{SUMMARY}}`, `{{EXPERIENCE}}`, and `{{EDUCATION}}` (or "EDUCATION & CERTIFICATIONS") so the pipeline can target edits. The pipeline:
 
-- **Critiques** the resume from a hiring manager's standpoint given the job description, then **proposes specific edits and additions** (no fabricated experience).
+- **Discussion:** A **Hiring Manager** agent critiques the resume for the job; a **Personal Manager** agent (knows the candidate from the resume and an optional additional-skills file) says what can and cannot honestly be claimed. The discussion leads to agreed edits, which are then synthesized into concrete edits.
 - **Bolds only keywords** in the intro (the section after the header and before PROFESSIONAL EXPERIENCE / EDUCATION & CERTIFICATIONS). No additional bolding in the header, experience, or education sections.
-- **Keeps the result to one page:** if the tailored doc would exceed one page when exported to PDF, it shortens by looping (LLM suggests one edit at a time, apply, re-check) then fallback deletions from the intro only. **Job positions and education lines are never removed.**
+- **Keeps the result to one page** (shorten loop then fallback). Job positions and education lines are never removed.
+
+**Additional skills file:** If `ADDITIONAL_SKILLS_PATH` is set to a text file path, the Personal Manager receives that file (plain text, bullets with `-`) and may suggest incorporating relevant items into the resume.
 
 ## Pipeline steps
 
@@ -92,11 +96,11 @@ Your Google Doc resume should use section markers such as `{{SUMMARY}}`, `{{EXPE
 2. Extract structured requirements (OpenAI, JSON) for copy naming and keyword context
 3. Copy the resume Doc (Drive API)
 4. Load resume content from the copy (Docs API)
-5. **Critique:** LLM critiques the resume from a hiring manager's standpoint given the job description
-6. **Propose edits:** LLM proposes specific edits and additions based on the critique
-7. Validate diff (OpenAI safety audit; no fabricated content). If validation fails (unsafe diff), the pipeline retries from step 6 up to 3 times, passing the auditor’s reasons to the edit step so the model can avoid those issues.
+5. Load optional additional skills file (if `ADDITIONAL_SKILLS_PATH` is set)
+6. **Discussion:** Hiring Manager critiques; Personal Manager responds (resume + additional skills). Plain-text exchange.
+7. **Synthesize:** Discussion → ResumeDiff. No separate validation step; the discussion outcome is applied directly.
 8. Apply edits to the copy
-9. **Keyword highlight:** LLM decides which keywords to bold in the intro only (with job description context). No bold in header, PROFESSIONAL EXPERIENCE, or EDUCATION & CERTIFICATIONS
+9. **Keyword highlight:** LLM picks keywords to bold in the intro only. No bold in header, experience, or education
 10. Shorten to one page if needed (loop then fallback)
 11. Summarize the difference to the original resume for output
 12. Export PDF (Drive API) into the chosen output path
