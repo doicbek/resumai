@@ -42,7 +42,7 @@ class ReorderBullet(BaseModel):
 class ResumeDiff(BaseModel):
     """Structured diff: what to add, modify, delete, reorder. No fabricated content."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")  # ignore extra keys from LLM (e.g. add_content)
 
     add_keywords: list[str] = []
     modify_bullets: list[ModifyBullet] = []

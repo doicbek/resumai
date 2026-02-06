@@ -3,16 +3,37 @@
 from resume_pipeline.config import Settings
 from resume_pipeline.llm.client import LLMClientError, completion_json, completion_text
 from resume_pipeline.llm.prompts import (
+    EXTRACT_RECOMMENDATIONS_SYSTEM,
     HIRING_MANAGER_SYSTEM,
     PERSONAL_MANAGER_SYSTEM,
     SHORTEN_SYSTEM,
     SYNTHESIZE_EDITS_SYSTEM,
+    SYNTHESIZE_SINGLE_RECOMMENDATION_SYSTEM,
+    extract_recommendations_user,
     hiring_manager_user,
     personal_manager_user,
     shorten_user,
     synthesize_edits_user,
+    synthesize_single_recommendation_user,
 )
-from resume_pipeline.models import ResumeDiff
+from resume_pipeline.models import ModifyBullet, ResumeDiff
+
+
+def _strip_bold_from_diff(diff: ResumeDiff) -> ResumeDiff:
+    """Remove any bold/emphasis markers from modify_bullets.rewrite; highlighter handles bold."""
+    from resume_pipeline.resume.google_docs_editor import _strip_bold_markers
+    if not diff.modify_bullets:
+        return diff
+    new_mods = [
+        ModifyBullet(original=m.original, rewrite=_strip_bold_markers(m.rewrite), reason=m.reason or "")
+        for m in diff.modify_bullets
+    ]
+    return ResumeDiff(
+        add_keywords=diff.add_keywords,
+        modify_bullets=new_mods,
+        delete_bullets=diff.delete_bullets,
+        reorder_bullets=diff.reorder_bullets,
+    )
 
 
 def _priority_keywords_from_requirements(requirements) -> list[str]:
@@ -31,23 +52,57 @@ def _priority_keywords_from_requirements(requirements) -> list[str]:
     return out
 
 
+def _format_requirements_for_hm(requirements) -> str:
+    """Format extracted job requirements for the hiring manager (order = decreasing weight)."""
+    if requirements is None:
+        return ""
+    lines: list[str] = []
+    for field in (
+        "must_have_skills",
+        "nice_to_have_skills",
+        "keywords",
+        "responsibilities",
+        "role",
+        "company",
+        "seniority",
+        "domain",
+    ):
+        val = getattr(requirements, field, None)
+        if val is None:
+            continue
+        if isinstance(val, list):
+            lines.append(f"{field}: " + ", ".join(str(v).strip() for v in val if v))
+        else:
+            s = str(val).strip()
+            if s:
+                lines.append(f"{field}: {s}")
+    return "\n".join(lines) if lines else ""
+
+
 def run_discussion(
     job_description: str,
     resume_text: str,
     additional_skills_text: str,
     config: Settings,
+    *,
+    requirements=None,
 ) -> list[tuple[str, str]]:
     """
-    Run a two-agent discussion: Hiring Manager critiques the resume for the job;
-    Personal Manager (with resume + additional skills) responds with what is reasonable to claim.
-    Returns a list of (role_name, content) e.g. [("Hiring Manager", "..."), ("Personal Manager", "...")].
+    Run a two-turn discussion:
+    1) Hiring Manager critiques the resume for the job.
+    2) Personal Manager responds with what is reasonable to claim (resume + skills).
+    Returns a list of (role_name, content).
     """
     transcript: list[tuple[str, str]] = []
 
-    # Turn 1: Hiring Manager critiques the resume from job description POV (free-form text)
+    # Turn 1: Hiring Manager critiques the resume (structured requirements + raw job description)
+    structured_req = _format_requirements_for_hm(requirements)
     hm_messages = [
         {"role": "system", "content": HIRING_MANAGER_SYSTEM},
-        {"role": "user", "content": hiring_manager_user(job_description, resume_text)},
+        {
+            "role": "user",
+            "content": hiring_manager_user(job_description, resume_text, structured_req),
+        },
     ]
     try:
         hm_content = completion_text(
@@ -95,8 +150,69 @@ def _format_transcript(transcript: list[tuple[str, str]]) -> str:
     )
 
 
+def extract_recommendations(
+    personal_manager_response: str,
+    config: Settings,
+) -> list[str]:
+    """
+    Extract a list of individual recommendations from the PM's response.
+    Returns a list of strings; each string is one recommendation to implement.
+    """
+    if not (personal_manager_response or "").strip():
+        return []
+    messages = [
+        {"role": "system", "content": EXTRACT_RECOMMENDATIONS_SYSTEM},
+        {"role": "user", "content": extract_recommendations_user(personal_manager_response)},
+    ]
+    try:
+        data = completion_json(
+            messages,
+            model=config.OPENAI_MODEL,
+            timeout_seconds=config.OPENAI_TIMEOUT_SECONDS,
+            max_retries=config.OPENAI_MAX_RETRIES,
+        )
+        recs = data.get("recommendations")
+        if isinstance(recs, list):
+            return [str(r).strip() for r in recs if r and str(r).strip()]
+        return []
+    except (LLMClientError, Exception):
+        return []
+
+
+def synthesize_single_recommendation(
+    recommendation: str,
+    resume_text: str,
+    job_description: str,
+    config: Settings,
+) -> ResumeDiff | None:
+    """
+    For one PM recommendation, find the best place in the document and produce
+    the minimal ResumeDiff for that single change.
+    """
+    if not (recommendation or "").strip():
+        return None
+    user_content = synthesize_single_recommendation_user(
+        recommendation, resume_text, job_description
+    )
+    messages = [
+        {"role": "system", "content": SYNTHESIZE_SINGLE_RECOMMENDATION_SYSTEM},
+        {"role": "user", "content": user_content},
+    ]
+    try:
+        data = completion_json(
+            messages,
+            model=config.OPENAI_MODEL,
+            timeout_seconds=config.OPENAI_TIMEOUT_SECONDS,
+            max_retries=config.OPENAI_MAX_RETRIES,
+        )
+        diff = ResumeDiff.model_validate(data)
+        return _strip_bold_from_diff(diff)
+    except (LLMClientError, Exception):
+        return None
+
+
 def synthesize_edits(
-    conversation_transcript: str,
+    transcript: list[tuple[str, str]],
     resume_text: str,
     job_description: str,
     config: Settings,
@@ -104,12 +220,15 @@ def synthesize_edits(
     validation_feedback: list[str] | None = None,
 ) -> ResumeDiff | None:
     """
-    Synthesize the hiring manager / personal manager discussion into a concrete ResumeDiff (edits).
+    Synthesize the Personal Manager's final response into a concrete ResumeDiff (edits).
+    Uses only the PM's final (refined) list; relevance is evaluated against the job description.
     If validation_feedback is provided, the prompt is augmented so the model avoids those issues.
     Returns ResumeDiff or None on failure.
     """
+    # Last turn is always Personal Manager refine
+    personal_manager_final = (transcript[-1][1] or "").strip() if transcript else ""
     user_content = synthesize_edits_user(
-        conversation_transcript, resume_text, job_description
+        personal_manager_final, resume_text, job_description
     )
     if validation_feedback:
         user_content += "\n\nA previous edit proposal was rejected by the safety auditor. Avoid the following and output a NEW edit proposal (same JSON format). You must still propose specific edits (modify_bullets and/or delete_bullets):\n"
@@ -125,7 +244,8 @@ def synthesize_edits(
             timeout_seconds=config.OPENAI_TIMEOUT_SECONDS,
             max_retries=config.OPENAI_MAX_RETRIES,
         )
-        return ResumeDiff.model_validate(data)
+        diff = ResumeDiff.model_validate(data)
+        return _strip_bold_from_diff(diff)
     except LLMClientError:
         raise
     except Exception as e:
@@ -161,7 +281,8 @@ def generate_shorten_diff(
             timeout_seconds=config.OPENAI_TIMEOUT_SECONDS,
             max_retries=config.OPENAI_MAX_RETRIES,
         )
-        return ResumeDiff.model_validate(data)
+        diff = ResumeDiff.model_validate(data)
+        return _strip_bold_from_diff(diff)
     except LLMClientError:
         raise
     except Exception as e:

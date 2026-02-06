@@ -1,4 +1,4 @@
-"""Pipeline: scrape -> extract -> copy -> load -> discussion (HM + PM) -> synthesize edits -> validate -> apply -> keyword highlight -> shorten -> summarize -> export PDF."""
+"""Pipeline: scrape -> extract -> copy -> load -> discussion (HM + PM) -> synthesize -> apply edits -> shorten -> highlighter (bold in intro only) -> summarize -> export PDF."""
 
 import os
 import tempfile
@@ -10,6 +10,7 @@ from resume_pipeline.llm.client import LLMClientError, completion_json
 from resume_pipeline.llm.prompts import EXTRACTION_SYSTEM, extraction_user
 from resume_pipeline.models import JobRequirements
 from resume_pipeline.scraping.job_scraper import ScrapeError, scrape_job_posting
+from resume_pipeline.utils import console
 from resume_pipeline.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -83,6 +84,7 @@ def run_pipeline(
     config = get_config()
 
     # 1. Scrape
+    console.step("Scrape", "job posting")
     with _timed_step("scrape"):
         try:
             job_markdown = scrape_job_posting(
@@ -96,6 +98,7 @@ def run_pipeline(
             raise PipelineError("scrape", "Scraped content too short or empty")
 
     # 2. Extract
+    console.step("Extract", "requirements from job")
     with _timed_step("extract"):
         messages = [
             {"role": "system", "content": EXTRACTION_SYSTEM},
@@ -121,6 +124,7 @@ def run_pipeline(
     # 3. Copy Doc (skip if dry_run to avoid creating a copy)
     copy_id: str | None = None
     if not dry_run:
+        console.step("Copy", "resume document")
         with _timed_step("copy_doc"):
             copy_id = _create_resume_copy(
                 config.RESUME_DOC_ID,
@@ -133,6 +137,7 @@ def run_pipeline(
         copy_id = config.RESUME_DOC_ID  # Use original for load in dry-run
 
     # 4. Load resume (from copy or original if dry-run)
+    console.step("Load", "resume content")
     with _timed_step("load_resume"):
         resume_data = _load_resume_content(copy_id)
         if not resume_data:
@@ -140,61 +145,69 @@ def run_pipeline(
     original_text_for_summary = resume_data["text"]
     resume_text = resume_data["text"]
 
-    # 5. Load additional skills file (optional): bullet points the personal manager can use
+    # 5. Load additional skills file: bullet points the personal manager always has access to (ADDITIONAL_SKILLS_PATH or skills.txt / additional_skills.txt in cwd)
     additional_skills_text = _load_additional_skills(config)
+    if additional_skills_text:
+        console.info(f"Using additional skills list ({len(additional_skills_text)} chars) for Personal Manager.")
 
-    # 6. Discussion: Hiring Manager critiques; Personal Manager responds with constraints (resume + additional skills)
+    # 6. Discussion: HM critique -> PM response
+    console.step("Discussion", "HM critique → PM response")
     with _timed_step("discussion"):
         from resume_pipeline.resume.diff_generator import run_discussion
 
         transcript = run_discussion(
-            job_markdown, resume_text, additional_skills_text, config=config
-        )
-        for role, content in transcript:
-            _preview = (content[:350] + "...") if len(content) > 350 else content
-            print(f"[discussion] {role} ({len(content)} chars):\n{_preview}\n")
-        from resume_pipeline.resume.diff_generator import _format_transcript
-
-        conversation_transcript = _format_transcript(transcript)
-
-    # 7. Synthesize discussion into edits (no validation; discussion is trusted)
-    from resume_pipeline.resume.diff_generator import synthesize_edits
-
-    with _timed_step("synthesize"):
-        diff = synthesize_edits(
-            conversation_transcript,
-            resume_text,
             job_markdown,
+            resume_text,
+            additional_skills_text,
             config=config,
+            requirements=requirements,
         )
-        if diff is None:
-            raise PipelineError("synthesize", "Synthesis failed")
-    n_mod, n_del, n_reorder = len(diff.modify_bullets or []), len(diff.delete_bullets or []), len(diff.reorder_bullets or [])
-    print(f"[synthesize] Proposal: {n_mod} modify_bullets, {n_del} delete_bullets, {n_reorder} reorder_bullets")
-    if diff.modify_bullets:
-        for i, m in enumerate(diff.modify_bullets[:3]):
-            orig_preview = (m.original[:60] + "...") if len(m.original) > 60 else m.original
-            rew_preview = (m.rewrite[:50] + "...") if len(m.rewrite) > 50 else m.rewrite
-            print(f"  modify_bullets[{i}]: \"{orig_preview}\" -> \"{rew_preview}\"")
-        if len(diff.modify_bullets) > 3:
-            print(f"  ... and {len(diff.modify_bullets) - 3} more")
 
-    # 8. Apply edits to copy (dry-run only prints summary)
+    # 7. Extract individual recommendations from PM response
+    from resume_pipeline.resume.diff_generator import (
+        extract_recommendations,
+        synthesize_single_recommendation,
+    )
+
+    pm_response = (transcript[-1][1] or "").strip() if transcript else ""
+    with _timed_step("extract_recommendations"):
+        recommendations = extract_recommendations(pm_response, config=config)
+    if not recommendations:
+        recommendations = [pm_response] if pm_response else []
+    console.step("Recommendations", "extracted from PM")
+    console.bullet_list("Edits to apply:", recommendations)
+
+    # 8. For each recommendation: synthesize single-item diff, find best place, apply (per-item)
+    console.step("Apply edits", "synthesize and write to doc")
     with _timed_step("apply_edits"):
         if dry_run:
-            print("Would apply: " + _format_diff_summary(diff))
+            for i, rec in enumerate(recommendations):
+                _diff = synthesize_single_recommendation(
+                    rec, resume_text, job_markdown, config=config
+                )
+                if _diff and (_diff.modify_bullets or _diff.delete_bullets or _diff.reorder_bullets):
+                    console.diff_line(i + 1, len(recommendations), _format_diff_summary(_diff), dry_run=True)
+            console.info("Would apply edits per recommendation (dry-run)")
         else:
-            print(f"[apply_edits] Applying diff to document: {_format_diff_summary(diff)}")
-            _apply_diff_to_doc(copy_id, diff, resume_data)
+            for i, rec in enumerate(recommendations):
+                resume_data = _load_resume_content(copy_id)
+                if not resume_data:
+                    break
+                current_text = resume_data.get("text", "")
+                diff = synthesize_single_recommendation(
+                    rec, current_text, job_markdown, config=config
+                )
+                if not diff:
+                    continue
+                if diff.modify_bullets or diff.delete_bullets or diff.reorder_bullets:
+                    console.diff_line(i + 1, len(recommendations), _format_diff_summary(diff), dry_run=False)
+                    _apply_diff_to_doc(copy_id, diff, resume_data)
 
     if dry_run:
         return "(dry-run; no PDF written)"
 
-    # 9. Keyword highlight: LLM picks keywords to bold in intro only (knows job description); no bold in header, PROFESSIONAL EXPERIENCE, or EDUCATION & CERTIFICATIONS
-    with _timed_step("keyword_highlight"):
-        _apply_keyword_highlight(copy_id, config, job_description=job_markdown, requirements=requirements)
-
-    # 10. Shorten to one page: loop — check length, one LLM edit at a time, then fallback
+    # 9. Shorten to one page: loop — check length, one LLM edit at a time, then fallback
+    console.step("Shorten", "to one page")
     with _timed_step("shorten"):
         temp_fd, temp_pdf = tempfile.mkstemp(suffix=".pdf")
         try:
@@ -210,7 +223,7 @@ def run_pipeline(
                     break
                 shorten_diff = _generate_shorten_diff(
                     resume_data["text"],
-                    lines_to_remove=3,
+                    lines_to_remove=1,
                     config=config,
                     one_edit_only=True,
                 )
@@ -227,19 +240,26 @@ def run_pipeline(
                 except OSError:
                     pass
 
+    # 10. Highlighter: decide which keywords to bold in intro only (after header, before Professional Experience)
+    console.step("Highlight", "keywords in intro")
+    with _timed_step("highlighter"):
+        _apply_keyword_highlight(copy_id, config, job_description=job_markdown, requirements=requirements)
+
     # 11. Summarize difference to original resume for output
     final_data = _load_resume_content(copy_id)
     final_text = (final_data or {}).get("text", "")
     if original_text_for_summary and final_text:
         summary = _summarize_resume_diff(original_text_for_summary, final_text, config)
         if summary:
-            print(summary)
+            console.summary_block(summary)
 
     # 12. Export PDF
+    console.step("Export", "PDF")
     with _timed_step("export_pdf"):
         out_path = output_path or "output/tailored_resume.pdf"
         Path(out_path).parent.mkdir(parents=True, exist_ok=True)
         _export_pdf(copy_id, out_path)
+    console.path_saved(out_path)
 
     return out_path
 
@@ -265,15 +285,25 @@ def _load_resume_content(doc_id: str) -> dict | None:
 
 
 def _load_additional_skills(config) -> str:
-    """Load optional additional skills file (bullet points). Returns content or empty string."""
-    path = getattr(config, "ADDITIONAL_SKILLS_PATH", None)
+    """Load additional skills file (bullet points) for the personal manager. Uses ADDITIONAL_SKILLS_PATH if set, else tries default paths. Returns content or empty string."""
+    path = getattr(config, "ADDITIONAL_SKILLS_PATH", None) or ""
+    path = path.strip()
     if not path:
-        return ""
+        # Default: look for skills file in cwd so PM always has access when file exists
+        for name in ("skills.txt", "additional_skills.txt"):
+            p = Path(name)
+            if p.is_file():
+                path = str(p)
+                break
+        else:
+            return ""
     p = Path(path)
     if not p.is_file():
         return ""
     try:
-        return p.read_text(encoding="utf-8").strip()
+        content = p.read_text(encoding="utf-8").strip()
+        logger.info("Loaded additional skills from %s (%d chars)", p, len(content))
+        return content
     except Exception:
         return ""
 

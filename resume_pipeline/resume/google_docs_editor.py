@@ -108,11 +108,13 @@ def _walk_content(content: list[dict], body_start: int = 1) -> tuple[str, list[t
     """
     Walk Docs API body.content (structural elements), return combined text and
     list of (start_index, end_index, is_bold) for each text run.
+    Horizontal rules and section breaks are included as placeholder segments so we don't
+    accidentally delete them when applying edits (they are skipped when building segments
+    otherwise, creating index gaps that can be spanned by deleteContentRange).
     Index 0 is reserved (newline before first char); body content usually starts at 1.
     """
     segments: list[tuple[int, int, str, bool]] = []
     for element in content:
-        el = element.get("paragraph") or element.get("table") or element.get("sectionBreak") or element.get("tableOfContents")
         if element.get("paragraph"):
             para = element["paragraph"]
             elements_list = para.get("elements") or []
@@ -129,6 +131,14 @@ def _walk_content(content: list[dict], body_start: int = 1) -> tuple[str, list[t
                 end = pe.get("endIndex")
                 if start is not None and end is not None:
                     segments.append((start, end, text, bold))
+        elif element.get("horizontalRule") or element.get("sectionBreak"):
+            # Preserve horizontal rules and section breaks as placeholder so index space has no gaps.
+            # Otherwise deleteContentRange can span over them and remove the line.
+            start = element.get("startIndex")
+            end = element.get("endIndex")
+            if start is not None and end is not None and end > start:
+                placeholder = "\n" * (end - start)
+                segments.append((start, end, placeholder, False))
         elif element.get("table"):
             for row in element["table"].get("tableRows") or []:
                 for cell in row.get("tableCells") or []:
@@ -168,7 +178,7 @@ def load_resume_content(doc_id: str) -> dict[str, Any]:
     body = doc.get("body") or {}
     content = body.get("content") or []
     full_text, bold_ranges = _walk_content(content)
-    # Build segments for position lookup
+    # Build segments for position lookup (include horizontal rules / section breaks as placeholders)
     segments: list[tuple[int, int, str, bool]] = []
     for element in content:
         if element.get("paragraph"):
@@ -184,6 +194,12 @@ def load_resume_content(doc_id: str) -> dict[str, Any]:
                 end = pe.get("endIndex")
                 if start is not None and end is not None:
                     segments.append((start, end, text, bold))
+        elif element.get("horizontalRule") or element.get("sectionBreak"):
+            start = element.get("startIndex")
+            end = element.get("endIndex")
+            if start is not None and end is not None and end > start:
+                placeholder = "\n" * (end - start)
+                segments.append((start, end, placeholder, False))
         elif element.get("table"):
             for row in element["table"].get("tableRows") or []:
                 for cell in row.get("tableCells") or []:
@@ -211,14 +227,19 @@ def load_resume_content(doc_id: str) -> dict[str, Any]:
 
 
 def _strip_bold_markers(rewrite: str) -> str:
-    """Remove ** from rewrite and return plain text."""
-    return re.sub(r"\*\*(.+?)\*\*", r"\1", rewrite)
+    """Remove all bold/emphasis markers from rewrite and return plain text only. Synthesizer must not add bold—highlighter does that."""
+    if not rewrite:
+        return rewrite
+    # Strip **...**, *...* (word-boundary), __...__
+    s = re.sub(r"\*\*(.+?)\*\*", r"\1", rewrite)
+    s = re.sub(r"\*([^*]+?)\*", r"\1", s)
+    s = re.sub(r"__(.+?)__", r"\1", s)
+    return s
 
 
-# Only apply bold to spans that look like keywords (short). LLMs often bold whole sentences;
-# we skip long spans so only keyword-length phrases get highlighted.
-MAX_BOLD_SPAN_CHARS = 28
-MAX_BOLD_SPAN_WORDS = 4
+# Only apply bold to keyword-length phrases. Reject anything that looks like a sentence.
+MAX_BOLD_SPAN_CHARS = 20
+MAX_BOLD_SPAN_WORDS = 3
 
 
 def _bold_spans_from_rewrite(rewrite: str) -> list[tuple[int, int]]:
@@ -383,6 +404,45 @@ def _find_phrase_in_region(
     return None
 
 
+def _get_char_at(segments: list[tuple[int, int, str, bool]], doc_index: int) -> str | None:
+    """Return the character at document index doc_index, or None if out of range."""
+    for start, end, text, _ in segments:
+        if start <= doc_index < end:
+            return text[doc_index - start]
+    return None
+
+
+def _expand_range_to_line(
+    segments: list[tuple[int, int, str, bool]], start_idx: int, end_idx: int
+) -> tuple[int, int]:
+    """
+    Expand (start_idx, end_idx) to full line boundaries so the range includes the entire line
+    (e.g. bullet character + text + newline). Avoids leaving an empty bullet when deleting.
+    """
+    if not segments:
+        return (start_idx, end_idx)
+    doc_end = max(e for _, e, _, _ in segments)
+    # Line start: first character after the previous newline (or 0)
+    line_start = start_idx
+    for i in range(start_idx - 1, -1, -1):
+        c = _get_char_at(segments, i)
+        if c == "\n":
+            line_start = i + 1
+            break
+        if c is None:
+            break
+    # Line end: index after the newline at end of this line (so we delete the newline too)
+    line_end = end_idx
+    for i in range(end_idx, doc_end):
+        c = _get_char_at(segments, i)
+        if c == "\n":
+            line_end = i + 1
+            break
+        if c is None:
+            break
+    return (line_start, line_end)
+
+
 def apply_diff(
     doc_id: str,
     diff: Any,
@@ -439,7 +499,7 @@ def apply_diff(
 
     # Bold in intro is applied later by the keyword_highlight pass (LLM chooses phrases); skip here.
 
-    # 2) delete_bullets
+    # 2) delete_bullets — expand to full line (bullet char + text + newline) so we don't leave an empty bullet
     for bullet in diff.delete_bullets:
         bullet = bullet.strip()
         if not bullet:
@@ -449,7 +509,7 @@ def apply_diff(
         if idx is None:
             del_skip_not_found += 1
             continue
-        s, e = _range_without_trailing_newline(segments, *idx)
+        s, e = _expand_range_to_line(segments, idx[0], idx[1])
         if s >= e:
             del_skip_other += 1
             continue
@@ -463,20 +523,6 @@ def apply_diff(
         del_applied += 1
         data = load_resume_content(doc_id)
         segments = data["content_segments"]
-
-    if not dry_run and (diff.modify_bullets or diff.delete_bullets):
-        print(
-            f"[apply_diff] modify_bullets: {mod_applied} applied, "
-            f"{mod_skip_not_found} skipped (text not found in doc), {mod_skip_other} skipped (other)."
-        )
-        print(
-            f"[apply_diff] delete_bullets: {del_applied} applied, "
-            f"{del_skip_not_found} skipped (text not found), {del_skip_other} skipped (other)."
-        )
-        if mod_skip_not_found or del_skip_not_found:
-            print(
-                "[apply_diff] If many skipped (text not found), the LLM may have returned text that doesn't match the document exactly (e.g. different whitespace or line breaks)."
-            )
 
     # 3) add_keywords: not applied—keywords are incorporated into intro bullets via modify_bullets only (no appending at end).
 
