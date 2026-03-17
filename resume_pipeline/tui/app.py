@@ -319,6 +319,7 @@ class RunScreen(Screen):
 class SkillsScreen(Screen):
     BINDINGS = [
         Binding("ctrl+s", "save", "Save"),
+        Binding("ctrl+r", "toggle_refiner", "Refiner"),
         Binding("escape", "cancel", "Back"),
     ]
 
@@ -329,14 +330,57 @@ class SkillsScreen(Screen):
         padding: 1;
         background: $surface;
     }
-    #skills-editor {
+    #skills-main {
+        layout: horizontal;
         height: 1fr;
+    }
+    #skills-editor {
+        width: 1fr;
+    }
+    #refiner-panel {
+        width: 45;
+        display: none;
+        border-left: solid $primary-background;
+        padding: 0 1;
+    }
+    #refiner-panel.visible {
+        display: block;
+    }
+    #refiner-header {
+        height: 1;
+        margin-bottom: 1;
+    }
+    #refiner-input {
+        height: 8;
+    }
+    #refiner-buttons {
+        height: 3;
+        layout: horizontal;
+    }
+    #refiner-buttons > Button {
+        margin-right: 1;
+    }
+    #refiner-conversation {
+        height: 1fr;
+        margin-top: 1;
+    }
+    #refiner-reply-bar {
+        height: 3;
+        layout: horizontal;
+        display: none;
+    }
+    #refiner-reply-bar.visible {
+        display: block;
+    }
+    #refiner-reply-input {
+        width: 1fr;
     }
     """
 
     def __init__(self) -> None:
         super().__init__()
         self._skills_path = self._find_skills_path()
+        self._pending_skills: str = ""
 
     def _find_skills_path(self) -> Path:
         """Resolve skills file path using same logic as the pipeline."""
@@ -354,14 +398,32 @@ class SkillsScreen(Screen):
     def compose(self) -> ComposeResult:
         yield Header()
         yield Static(
-            f"[bold]Skills Editor[/] — {self._skills_path}  |  Ctrl+S to save, Esc to go back",
+            f"[bold]Skills Editor[/] — {self._skills_path}  |  Ctrl+S save, Ctrl+R refiner, Esc back",
             id="skills-header",
         )
-        content = ""
-        if self._skills_path.is_file():
-            content = self._skills_path.read_text(encoding="utf-8")
-        yield TextArea(content, language="markdown", id="skills-editor")
+        with Horizontal(id="skills-main"):
+            content = ""
+            if self._skills_path.is_file():
+                content = self._skills_path.read_text(encoding="utf-8")
+            yield TextArea(content, language="markdown", id="skills-editor")
+            with Vertical(id="refiner-panel"):
+                yield Static("[bold magenta]Skill Refiner[/]", id="refiner-header")
+                yield TextArea(
+                    "",
+                    id="refiner-input",
+                )
+                with Horizontal(id="refiner-buttons"):
+                    yield Button("Refine", variant="primary", id="refine-btn")
+                    yield Button("Accept", variant="success", id="accept-btn", disabled=True)
+                    yield Button("Clear", id="clear-refiner-btn")
+                yield RichLog(id="refiner-conversation", highlight=True, markup=True, wrap=True)
+                with Horizontal(id="refiner-reply-bar"):
+                    yield Input(placeholder="Answer...", id="refiner-reply-input")
+                    yield Button("Send", variant="primary", id="reply-btn")
         yield Footer()
+
+    def _refiner_log(self, text: str) -> None:
+        self.query_one("#refiner-conversation", RichLog).write(text)
 
     def action_save(self) -> None:
         editor = self.query_one("#skills-editor", TextArea)
@@ -370,6 +432,182 @@ class SkillsScreen(Screen):
 
     def action_cancel(self) -> None:
         self.app.pop_screen()
+
+    def action_toggle_refiner(self) -> None:
+        panel = self.query_one("#refiner-panel")
+        if panel.has_class("visible"):
+            panel.remove_class("visible")
+        else:
+            panel.add_class("visible")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "refine-btn":
+            self._refine_skills()
+        elif event.button.id == "accept-btn":
+            self._accept_skills()
+        elif event.button.id == "clear-refiner-btn":
+            self._clear_refiner()
+        elif event.button.id == "reply-btn":
+            self._send_reply()
+
+    def _refine_skills(self) -> None:
+        raw_input = self.query_one("#refiner-input", TextArea).text.strip()
+        if not raw_input:
+            self.notify("Write some rough notes first!", severity="warning")
+            return
+        existing = self.query_one("#skills-editor", TextArea).text
+        self.query_one("#refine-btn", Button).disabled = True
+        self._refiner_log(f"[dim]You:[/] {raw_input[:200]}{'...' if len(raw_input) > 200 else ''}")
+        self._refiner_log("[dim]Refining...[/]")
+        self._call_refiner(raw_input, existing)
+
+    @work(thread=True)
+    def _call_refiner(self, raw_input: str, existing_skills: str) -> None:
+        from dotenv import load_dotenv
+
+        load_dotenv()
+
+        from resume_pipeline.config import get_config
+        from resume_pipeline.llm.client import completion_text
+
+        config = get_config()
+
+        system = (
+            "You are a skill-writing assistant for a resume skills file. "
+            "The user will give you rough notes, bullet points, or incoherent descriptions of things they can do. "
+            "Your job is to polish these into well-structured skill entries in this markdown format:\n\n"
+            "- Skill Name (proficiency): Evidence or description\n\n"
+            "Where (proficiency) is optional (use: expert, proficient, familiar) and the evidence after ':' is optional.\n\n"
+            "Rules:\n"
+            "- Be concise but specific — quantify where possible\n"
+            "- Use technical language appropriate for a resume\n"
+            "- Group related items if they fit a single skill entry\n"
+            "- If the user's input is ambiguous or you need more detail, ask 1-3 short clarifying questions "
+            "prefixed with 'QUESTION:' (one per line). Only ask when genuinely needed.\n"
+            "- If you can reasonably infer additional related skills the user likely has, suggest them "
+            "prefixed with 'SUGGESTION:' (one per line)\n"
+            "- Output polished skills as lines starting with '- ' (the actual entries)\n"
+            "- If you suggest a section header, prefix with '# '\n"
+            "- Do NOT repeat skills already in the existing file\n"
+        )
+
+        existing_block = (
+            f"\n\nExisting skills file (do not duplicate these):\n{existing_skills[:3000]}"
+            if existing_skills.strip()
+            else ""
+        )
+
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": f"Polish these rough notes into skill entries:\n\n{raw_input}{existing_block}"},
+        ]
+
+        try:
+            response = completion_text(
+                messages,
+                model=config.OPENAI_MODEL,
+                timeout_seconds=config.OPENAI_TIMEOUT_SECONDS,
+                max_retries=config.OPENAI_MAX_RETRIES,
+            )
+            self.app.call_from_thread(self._handle_refiner_response, response, messages)
+        except Exception as e:
+            self.app.call_from_thread(self._refiner_log, f"[bold red]Error:[/] {e}")
+            self.app.call_from_thread(
+                lambda: self.query_one("#refine-btn", Button).__setattr__("disabled", False)
+            )
+
+    def _handle_refiner_response(self, response: str, messages: list) -> None:
+        self.query_one("#refine-btn", Button).disabled = False
+        self._refiner_messages = messages + [{"role": "assistant", "content": response}]
+
+        lines = response.strip().split("\n")
+        questions = [l for l in lines if l.strip().startswith("QUESTION:")]
+        suggestions = [l for l in lines if l.strip().startswith("SUGGESTION:")]
+        skill_lines = [l for l in lines if l.strip().startswith("- ") or l.strip().startswith("# ")]
+
+        # Display the response
+        if skill_lines:
+            self._refiner_log("\n[bold green]Polished skills:[/]")
+            for line in skill_lines:
+                self._refiner_log(f"  {line}")
+            self._pending_skills = "\n".join(skill_lines)
+            self.query_one("#accept-btn", Button).disabled = False
+
+        if suggestions:
+            self._refiner_log("\n[bold blue]Suggestions:[/]")
+            for s in suggestions:
+                text = s.strip().removeprefix("SUGGESTION:").strip()
+                self._refiner_log(f"  [blue]+ {text}[/]")
+
+        if questions:
+            self._refiner_log("\n[bold yellow]Questions:[/]")
+            for q in questions:
+                text = q.strip().removeprefix("QUESTION:").strip()
+                self._refiner_log(f"  [yellow]? {text}[/]")
+            # Show reply bar
+            reply_bar = self.query_one("#refiner-reply-bar")
+            reply_bar.add_class("visible")
+            self.query_one("#refiner-reply-input", Input).focus()
+
+    def _send_reply(self) -> None:
+        reply_input = self.query_one("#refiner-reply-input", Input)
+        reply = reply_input.value.strip()
+        if not reply:
+            return
+        reply_input.value = ""
+
+        if not hasattr(self, "_refiner_messages"):
+            return
+
+        self._refiner_log(f"\n[dim]You:[/] {reply}")
+        self._refiner_log("[dim]Refining...[/]")
+
+        self._refiner_messages.append({"role": "user", "content": reply})
+        existing = self.query_one("#skills-editor", TextArea).text
+        self._continue_refiner(list(self._refiner_messages), existing)
+
+    @work(thread=True)
+    def _continue_refiner(self, messages: list, existing_skills: str) -> None:
+        from dotenv import load_dotenv
+
+        load_dotenv()
+
+        from resume_pipeline.config import get_config
+        from resume_pipeline.llm.client import completion_text
+
+        config = get_config()
+
+        try:
+            response = completion_text(
+                messages,
+                model=config.OPENAI_MODEL,
+                timeout_seconds=config.OPENAI_TIMEOUT_SECONDS,
+                max_retries=config.OPENAI_MAX_RETRIES,
+            )
+            self.app.call_from_thread(self._handle_refiner_response, response, messages)
+        except Exception as e:
+            self.app.call_from_thread(self._refiner_log, f"[bold red]Error:[/] {e}")
+
+    def _accept_skills(self) -> None:
+        if not self._pending_skills:
+            return
+        editor = self.query_one("#skills-editor", TextArea)
+        current = editor.text
+        if current and not current.endswith("\n"):
+            current += "\n"
+        editor.text = current + self._pending_skills + "\n"
+        self._refiner_log("\n[bold green]✓ Skills added to editor.[/] Don't forget to Ctrl+S to save.")
+        self._pending_skills = ""
+        self.query_one("#accept-btn", Button).disabled = True
+
+    def _clear_refiner(self) -> None:
+        self.query_one("#refiner-input", TextArea).text = ""
+        self.query_one("#refiner-conversation", RichLog).clear()
+        self.query_one("#refiner-reply-bar").remove_class("visible")
+        self.query_one("#accept-btn", Button).disabled = True
+        self._pending_skills = ""
+        if hasattr(self, "_refiner_messages"):
+            del self._refiner_messages
 
 
 # ── Main App ─────────────────────────────────────────────────────────

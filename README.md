@@ -42,6 +42,7 @@ The TUI provides:
 - Live pipeline step progress with status indicators
 - Scrollable log of LLM outputs (discussion, recommendations, diffs)
 - Built-in skills file editor (Ctrl+E to switch, Ctrl+S to save)
+- **Skill Refiner** (Ctrl+R in skills editor): write rough notes and the LLM polishes them into properly formatted skill entries, asks clarifying questions when ambiguous, and suggests related skills you might have
 - Interactive follow-up question input
 
 ### CLI

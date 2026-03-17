@@ -78,7 +78,7 @@ Requires a `.env` file (see `.env.example`). Key variables:
 | `skills/formatter.py` | Renders structured skills into formatted text for LLM prompts |
 | `utils/output.py` | `OutputHandler` Protocol — abstraction for pipeline-to-UI communication |
 | `utils/console.py` | CLI output with ANSI colors + `CLIOutputHandler` (default `OutputHandler` impl) |
-| `tui/app.py` | Textual TUI app — `RunScreen` (pipeline runner) + `SkillsScreen` (skills editor) |
+| `tui/app.py` | Textual TUI app — `RunScreen` (pipeline runner) + `SkillsScreen` (skills editor with LLM refiner) |
 | `tui/handler.py` | `TUIOutputHandler` — bridges pipeline events to Textual messages |
 
 ## Error Handling
