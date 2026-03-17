@@ -15,7 +15,8 @@ from resume_pipeline.utils.logging import configure_logging
 def main() -> int:
     load_dotenv()
     parser = argparse.ArgumentParser(description="Tailor resume to a LinkedIn job posting and export PDF.")
-    parser.add_argument("url", metavar="linkedin-url", help="URL of the LinkedIn job posting")
+    parser.add_argument("url", nargs="?", metavar="linkedin-url", help="URL of the LinkedIn job posting")
+    parser.add_argument("--tui", action="store_true", help="Launch interactive TUI")
     parser.add_argument("--dry-run", action="store_true", help="Compute and log edits without applying or exporting")
     parser.add_argument(
         "--output",
@@ -24,6 +25,18 @@ def main() -> int:
         help="Output PDF path (default: output/tailored_resume.pdf)",
     )
     args = parser.parse_args()
+
+    # TUI mode
+    if args.tui:
+        from resume_pipeline.tui.app import ResumAIApp
+
+        app = ResumAIApp()
+        app.run()
+        return 0
+
+    # CLI mode requires URL
+    if not args.url:
+        parser.error("url is required (or use --tui for interactive mode)")
 
     configure_logging(level=logging.ERROR)
     try:

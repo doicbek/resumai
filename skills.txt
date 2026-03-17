@@ -1,0 +1,55 @@
+# Languages & Tools
+- Python (expert)
+- C++ (proficient)
+- C (proficient)
+- MATLAB (proficient)
+- SQL
+- SQLite
+
+# Scientific Computing
+- numpy
+- LAPACK
+- CUDA
+- OpenMP
+- MPI
+- pandas
+- MCMC
+- Bayesian statistics
+
+# ML & Deep Learning Frameworks
+- PyTorch (expert): Advanced use including custom collate functions, mixed precision (bf16/fp16), gradient accumulation, compiled models (torch.compile), and CUDA performance settings
+- TensorFlow
+- JAX
+- blob detection
+
+# Deep Learning Systems Engineering
+- Distributed Training & HPC (expert): Configured multi-node, multi-GPU training with DDP and DeepSpeed, including ZeRO optimization, CPU offloading, NCCL backend tuning, and SLURM environment control
+- Training Pipeline Design: Designed and implemented a scalable training pipeline using PyTorch Lightning, including loss engineering, regularization, and optimizer scheduling
+- Performance Optimization: Applied GPU memory and throughput optimizations (TF32, pinned memory, cosine LR scheduling, cuDNN benchmarking) to improve training efficiency
+- Data Pipeline Engineering: Built high-throughput DataLoader workflows with worker initialization, prefetching, padding strategies for variable-length sequences, and HDF5-backed datasets
+- Loss Function Engineering: Implemented class-imbalance handling via dynamic positive weighting and optional orthogonal regularization
+- Experiment Infrastructure & Reproducibility: Integrated checkpointing, TensorBoard logging, hyperparameter persistence, and CLI-driven experiment configuration
+- Systems-Level ML Thinking: Demonstrated end-to-end ownership of the training stack, from dataset ingestion through distributed execution to checkpoint recovery
+
+# Multimodal & NLP
+- Multimodal ML Architecture: Designed a neural training pipeline that conditions timeseries predictions on natural language inputs by integrating a BERT-class encoder into a custom model
+- LLM / Transformer Integration: Incorporated HuggingFace tokenizers and ModernBERT into a production training stack, managing sequence truncation, attention masks, and batch tokenization
+- Cross-Modal Data Engineering: Built a collate pipeline that jointly processes heterogeneous modalities (variable-length sensor data + text), aligning them into a single training batch
+- Representation Learning Strategy: Enabled text-conditioned feature learning within a transformer-style architecture, indicating understanding of fusion mechanisms rather than simple feature concatenation
+- Applied NLP Systems: Operationalized pretrained language models inside a distributed PyTorch workflow rather than using them in isolation
+- End-to-End Multimodal Training Infrastructure: Extended an existing distributed GPU training system to support text without sacrificing performance characteristics (DDP, DeepSpeed, mixed precision)
+
+# AI & Genertic AI
+- Agentic AI System Design: Designed systems where multiple language-model roles collaborate to analyze information, reason about changes, and generate improved outputs
+- Applied Generative AI Engineering: Built production-oriented workflows that leverage large language models to automate complex knowledge-work tasks
+
+# Scientific Domain Expertise
+- using computer vision techniques (ridge detection, pattern recognition) to reconstruct the 3D Galactic magnetic field using a 2D image of starlight emission
+- Statistical Inverse Modeling for Complex Systems: Formulated a maximum-likelihood framework utilizing observing matrices to produce unbiased signal maps from high-dimensional, filtered observational data
+- High-Performance Numerical Optimization: Implemented iterative linear solvers (e.g., Bi-CGSTAB) with block Jacobi preconditioning to solve O(10^5) pixel-space linear systems efficiently without requiring explicit matrix construction
+- Multi-Source Data Fusion Infrastructure: Designed a framework to integrate heterogeneous datasets from ground-based (BICEP/Keck) and space-based (Planck) observatories, effectively regularizing ill-defined numerical problems by filling in observational null-spaces
+- Robustness Engineering & Pipeline Validation: Built an alternative map-based analysis pipeline to cross-validate established power-spectrum methods, demonstrating high correlation (84%) and increasing system robustness against complex astrophysical biases
+- Monte Carlo Simulation & Error Characterization: Developed a large-scale simulation harness to propagate statistical uncertainties and quantify numerical residuals across hundreds of signal-plus-noise realizations
+
+# DevOps & Infrastructure
+- Containerization and orchestration technologies like Docker and Singularity

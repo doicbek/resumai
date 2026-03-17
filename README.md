@@ -11,7 +11,7 @@ A Python pipeline that tailors your resume to a LinkedIn job posting and exports
   - `GOOGLE_APPLICATION_CREDENTIALS` – Path to a **Service Account** JSON key (not OAuth client credentials)
   - `GOOGLE_DRIVE_COPY_FOLDER_ID` – **Required for new service accounts (created after Apr 2025).** Folder ID where the tailored copy is created. Use a folder **inside a Shared Drive** (not My Drive); share the Shared Drive or folder with the service account. See [Google's change](https://forum.rclone.org/t/google-drive-service-account-changes-and-rclone/50136).
   - `FIRECRAWL_API_KEY` – (optional) Prefer Firecrawl for scraping; otherwise Playwright is used
-  - `ADDITIONAL_SKILLS_PATH` – (optional) Path to a text file listing additional skills (bullet points with "-"). Used by the personal manager agent in the discussion.
+  - `ADDITIONAL_SKILLS_PATH` – (optional) Path to a skills file. Supports markdown with `# Section` headers (recommended) or flat bullet lists. Used by the personal manager agent in the discussion.
 
 ## Setup
 
@@ -28,6 +28,23 @@ cp .env.example .env
 **New service accounts (April 2025+):** Google [changed behavior](https://forum.rclone.org/t/google-drive-service-account-changes-and-rclone/50136) so new service accounts cannot own Drive items (no 15 GB storage). You must set `GOOGLE_DRIVE_COPY_FOLDER_ID` to a folder **inside a Shared Drive** (not My Drive). Create or use a Shared Drive, create a folder in it, share that Shared Drive or folder with the service account email as **Content manager** (or Editor), and set the folder's ID in `.env`. The pipeline uses `supportsAllDrives=True` so the copy is created in the Shared Drive and does not use the service account's quota.
 
 ## How to use
+
+### Interactive TUI
+
+Launch the interactive terminal UI with pipeline runner and built-in skills editor:
+
+```bash
+python run.py --tui
+```
+
+The TUI provides:
+- URL input, dry-run toggle, and output path configuration
+- Live pipeline step progress with status indicators
+- Scrollable log of LLM outputs (discussion, recommendations, diffs)
+- Built-in skills file editor (Ctrl+E to switch, Ctrl+S to save)
+- Interactive follow-up question input
+
+### CLI
 
 **Basic usage:** pass the LinkedIn job URL as the first argument. The tailored PDF is written to `output/tailored_resume.pdf` by default.
 
@@ -88,7 +105,22 @@ Your Google Doc resume should use section markers such as `{{SUMMARY}}`, `{{EXPE
 - **Bolds only keywords** in the intro (the section after the header and before PROFESSIONAL EXPERIENCE / EDUCATION & CERTIFICATIONS). No additional bolding in the header, experience, or education sections.
 - **Keeps the result to one page** (shorten loop then fallback). Job positions and education lines are never removed.
 
-**Additional skills file:** If `ADDITIONAL_SKILLS_PATH` is set to a text file path, the Personal Manager receives that file (plain text, bullets with `-`) and may suggest incorporating relevant items into the resume.
+**Additional skills file:** If `ADDITIONAL_SKILLS_PATH` is set (or `skills.txt` exists in the working directory), the Personal Manager receives the skills and may suggest incorporating relevant items into the resume. The recommended format uses markdown sections with optional proficiency levels and evidence:
+
+```markdown
+# Languages & Tools
+- Python (expert)
+- C++ (proficient)
+
+# ML & Deep Learning
+- PyTorch (expert): Designed scalable training pipeline with Lightning, DDP, DeepSpeed
+- TensorFlow
+
+# Domain Expertise
+- Distributed Training & HPC: Multi-node multi-GPU with DDP, DeepSpeed ZeRO, NCCL tuning
+```
+
+Flat bullet lists (the old format) are also supported for backward compatibility.
 
 ## Pipeline steps
 
